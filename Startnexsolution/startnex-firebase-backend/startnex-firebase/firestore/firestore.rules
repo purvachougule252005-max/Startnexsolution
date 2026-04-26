@@ -1,0 +1,192 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─────────────────────────────────────────────
+    //  Helper Functions
+    // ─────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isModerator() {
+      return isAuthenticated() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'moderator'];
+    }
+
+    function isValidEmail(email) {
+      return email.matches('.*@.*\\..*');
+    }
+
+    function isNotTooLarge(field, maxLen) {
+      return field.size() <= maxLen;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function isRateLimited(path, limit) {
+      // Basic rate-limit guard — enforced properly via Cloud Functions
+      return true;
+    }
+
+    // ─────────────────────────────────────────────
+    //  /users/{userId}
+    // ─────────────────────────────────────────────
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId)
+        && hasRequiredFields(['email', 'displayName', 'role', 'createdAt'])
+        && request.resource.data.role == 'user'       // cannot self-assign admin
+        && isValidEmail(request.resource.data.email)
+        && isNotTooLarge(request.resource.data.displayName, 100);
+
+      allow update: if (isOwner(userId)
+          && !('role' in request.resource.data.diff(resource.data).affectedKeys())  // users can't change own role
+          && !('email' in request.resource.data.diff(resource.data).affectedKeys())) // email changes via Auth only
+        || isAdmin();
+
+      allow delete: if isAdmin();
+
+      // Sub-collection: user activity logs (read-only for owner)
+      match /activityLogs/{logId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if false; // written only by Cloud Functions
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    //  /contacts/{contactId}  — Contact form submissions
+    // ─────────────────────────────────────────────
+    match /contacts/{contactId} {
+      // Anyone can submit a contact form (public form)
+      allow create: if hasRequiredFields(['name', 'email', 'phone', 'service', 'message', 'createdAt'])
+        && isValidEmail(request.resource.data.email)
+        && isNotTooLarge(request.resource.data.message, 2000)
+        && isNotTooLarge(request.resource.data.name, 100)
+        && request.resource.data.status == 'new';  // initial status must be 'new'
+
+      // Only admins/moderators can read/update/delete contacts
+      allow read, update, delete: if isModerator();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /leads/{leadId}  — Newsletter subscriptions
+    // ─────────────────────────────────────────────
+    match /leads/{leadId} {
+      allow create: if hasRequiredFields(['email', 'subscribedAt', 'status'])
+        && isValidEmail(request.resource.data.email)
+        && request.resource.data.status == 'active';
+
+      allow read, update, delete: if isModerator();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /services/{serviceId}  — Agency services
+    // ─────────────────────────────────────────────
+    match /services/{serviceId} {
+      // Public can read active services
+      allow read: if resource.data.isActive == true || isModerator();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /projects/{projectId}  — Portfolio projects
+    // ─────────────────────────────────────────────
+    match /projects/{projectId} {
+      // Public can read published projects
+      allow read: if resource.data.status == 'published' || isModerator();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /blogPosts/{postId}  — Blog posts
+    // ─────────────────────────────────────────────
+    match /blogPosts/{postId} {
+      // Published posts visible to all
+      allow read: if resource.data.status == 'published' || isModerator();
+
+      allow create: if isModerator()
+        && hasRequiredFields(['title', 'content', 'author', 'category', 'status', 'createdAt'])
+        && isNotTooLarge(request.resource.data.title, 200)
+        && isNotTooLarge(request.resource.data.content, 50000);
+
+      allow update: if isModerator()
+        && isNotTooLarge(request.resource.data.title, 200)
+        && isNotTooLarge(request.resource.data.content, 50000);
+
+      allow delete: if isAdmin();
+
+      // Comments sub-collection
+      match /comments/{commentId} {
+        allow read: if true; // Public can read comments on published posts
+        allow create: if isAuthenticated()
+          && hasRequiredFields(['authorId', 'content', 'createdAt'])
+          && isOwner(request.resource.data.authorId)
+          && isNotTooLarge(request.resource.data.content, 1000);
+        allow update: if isOwner(resource.data.authorId) || isAdmin();
+        allow delete: if isOwner(resource.data.authorId) || isAdmin();
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    //  /testimonials/{testimonialId}
+    // ─────────────────────────────────────────────
+    match /testimonials/{testimonialId} {
+      allow read: if resource.data.isApproved == true || isAdmin();
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['authorId', 'clientName', 'company', 'rating', 'content', 'createdAt'])
+        && isOwner(request.resource.data.authorId)
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && isNotTooLarge(request.resource.data.content, 1000)
+        && request.resource.data.isApproved == false; // requires admin approval
+      allow update, delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /analytics/{docId}  — Site analytics (admin only)
+    // ─────────────────────────────────────────────
+    match /analytics/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /settings/{settingId}  — Site settings
+    // ─────────────────────────────────────────────
+    match /settings/{settingId} {
+      allow read: if true;      // public settings (site config, hours, etc.)
+      allow write: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /notifications/{notificationId}
+    // ─────────────────────────────────────────────
+    match /notifications/{notificationId} {
+      allow read: if isOwner(resource.data.userId) || isAdmin();
+      allow create: if false;   // only Cloud Functions write notifications
+      allow update: if isOwner(resource.data.userId); // user can mark as read
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  Deny everything else
+    // ─────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

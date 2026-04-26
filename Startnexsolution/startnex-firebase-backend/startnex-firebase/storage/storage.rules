@@ -1,0 +1,101 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ─────────────────────────────────────────────
+    //  Helper Functions
+    // ─────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isModerator() {
+      return isAuthenticated() &&
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role in ['admin', 'moderator'];
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidImage() {
+      return request.resource.contentType.matches('image/.*')
+        && request.resource.size <= 5 * 1024 * 1024; // 5 MB max
+    }
+
+    function isValidDocument() {
+      return request.resource.contentType in [
+          'application/pdf',
+          'application/msword',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ]
+        && request.resource.size <= 10 * 1024 * 1024; // 10 MB max
+    }
+
+    function isValidVideo() {
+      return request.resource.contentType.matches('video/.*')
+        && request.resource.size <= 100 * 1024 * 1024; // 100 MB max
+    }
+
+    // ─────────────────────────────────────────────
+    //  /avatars/{userId}/**  — User profile pictures
+    // ─────────────────────────────────────────────
+    match /avatars/{userId}/{fileName} {
+      allow read: if true;  // profile pictures are public
+      allow write: if isOwner(userId) && isValidImage();
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /portfolio/{projectId}/**  — Portfolio images/videos
+    // ─────────────────────────────────────────────
+    match /portfolio/{projectId}/{allPaths=**} {
+      allow read: if true;  // portfolio is public
+      allow write: if isAdmin() && (isValidImage() || isValidVideo());
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /blog/{postId}/**  — Blog post images
+    // ─────────────────────────────────────────────
+    match /blog/{postId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if isModerator() && isValidImage();
+      allow delete: if isModerator();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /documents/{category}/**  — Brochures, case studies, etc.
+    // ─────────────────────────────────────────────
+    match /documents/{category}/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidDocument();
+      allow delete: if isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  /temp/{userId}/**  — Temporary uploads (cleaned by Cloud Function)
+    // ─────────────────────────────────────────────
+    match /temp/{userId}/{fileName} {
+      allow read: if isOwner(userId);
+      allow write: if isOwner(userId)
+        && (isValidImage() || isValidDocument())
+        && request.resource.size <= 10 * 1024 * 1024;
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    //  Deny everything else
+    // ─────────────────────────────────────────────
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "startnex-solution-prod",
+    "staging": "startnex-solution-staging"
+  }
+}
